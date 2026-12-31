@@ -47,6 +47,7 @@ struct async_data {
   em_dlopen_callback onsuccess;
   em_arg_callback_func onerror;
   void* user_data;
+  struct dso* dso;
   int flags;
   char filename[];
 };
@@ -430,15 +431,15 @@ int _emscripten_proxy_dlsync(pthread_t target_thread) {
 
 static void start_dlopen(void* arg);
 
-static void finish_dlopen(struct async_data* data, struct dso* dso) {
-  do_write_unlock();
+static void finish_dlopen(void* arg) {
+  struct async_data* data = arg;
   async_queue = data->next;
   if (async_queue) {
     // Runs after the callback, which can still need the lock for dlsym.
     emscripten_set_timeout(start_dlopen, 0, async_queue);
   }
-  if (dso) {
-    data->onsuccess(data->user_data, dso);
+  if (data->dso) {
+    data->onsuccess(data->user_data, data->dso);
   } else {
     data->onerror(data->user_data);
   }
@@ -451,13 +452,16 @@ static void dlopen_onsuccess(struct dso* dso, void* user_data) {
       dso->mem_addr,
       dso->mem_size);
   load_library_done(dso);
-  finish_dlopen(user_data, dso);
+  do_write_unlock();
+  ((struct async_data*)user_data)->dso = dso;
+  finish_dlopen(user_data);
 }
 
 static void dlopen_onerror(struct dso* dso, void* user_data) {
   dbg("dlopen_js_onerror: dso=%p", dso);
   free(dso);
-  finish_dlopen(user_data, NULL);
+  do_write_unlock();
+  finish_dlopen(user_data);
 }
 
 // Modified version of path_open from musl/ldso/dynlink.c
@@ -583,20 +587,19 @@ static void start_dlopen(void* arg) {
   do_write_lock();
   char buf[2*NAME_MAX+2];
   const char* filename = find_dylib(buf, data->filename, sizeof buf);
-  struct dso* p = find_existing(filename);
-  if (p) {
-    finish_dlopen(data, p);
-    return;
+  data->dso = find_existing(filename);
+  if (!data->dso) {
+    struct dso* p = load_library_start(filename, data->flags);
+    if (p) {
+      dbg("calling emscripten_dlopen_js %p", p);
+      // Unlock happens in dlopen_onsuccess/dlopen_onerror
+      _emscripten_dlopen_js(p, dlopen_onsuccess, dlopen_onerror, data);
+      return;
+    }
   }
-  p = load_library_start(filename, data->flags);
-  if (!p) {
-    finish_dlopen(data, NULL);
-    return;
-  }
-
-  dbg("calling emscripten_dlopen_js %p", p);
-  // Unlock happens in dlopen_onsuccess/dlopen_onerror
-  _emscripten_dlopen_js(p, dlopen_onsuccess, dlopen_onerror, data);
+  do_write_unlock();
+  // There is nothing to load, but callbacks never run inside emscripten_dlopen.
+  emscripten_set_timeout(finish_dlopen, 0, data);
 }
 
 void emscripten_dlopen(const char* filename,
@@ -606,8 +609,7 @@ void emscripten_dlopen(const char* filename,
                        em_arg_callback_func onerror) {
   dbg("emscripten_dlopen: %s", filename);
   if (!filename) {
-    onsuccess(user_data, head->dso);
-    return;
+    filename = main_dso.name;
   }
 
   struct async_data* d =
@@ -616,6 +618,7 @@ void emscripten_dlopen(const char* filename,
   d->user_data = user_data;
   d->onsuccess = onsuccess;
   d->onerror = onerror;
+  d->dso = NULL;
   d->flags = flags;
   strcpy(d->filename, filename);
 

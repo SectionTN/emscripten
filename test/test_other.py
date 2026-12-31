@@ -7719,6 +7719,19 @@ Module.postRun = async () => {
                  cflags=['-sMAIN_MODULE=2', '-sEXIT_RUNTIME', '--embed-file', 'liba.so', '--embed-file', 'libb.so'] + args)
 
   @parameterized({
+    'loaded': ('"libside.so"', 'RTLD_NOW', 'loaded'),
+    'main': ('NULL', 'RTLD_NOW', 'loaded'),
+    'bad_flags': ('"libother.so"', '0', 'failed'),
+  })
+  def test_dlopen_async_callbacks(self, file, flags, expected):
+    # Callbacks must not run before emscripten_dlopen returns.
+    create_file('side.c', 'int foo = 42;\n')
+    self.run_process([EMCC, 'side.c', '-o', 'libside.so', '-sSIDE_MODULE'])
+    self.do_runf('other/test_dlopen_async_callbacks.c', f'{expected} callback\n{expected} promise\n',
+                 cflags=['-sMAIN_MODULE=2', '-sEXIT_RUNTIME', '--embed-file', 'libside.so',
+                         f'-DCASE_FILE={file}', f'-DCASE_FLAGS={flags}'])
+
+  @parameterized({
     '': ([],),
     'pthreads': (['-pthread', '-Wno-experimental'],),
   })
